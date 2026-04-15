@@ -67,6 +67,40 @@ interface AppRuntimeAPI {
   onStatus: (callback: (status: AppRuntimeStatus) => void) => () => void
 }
 
+type DoctorStatus = 'pass' | 'warn' | 'fail'
+type DoctorRepairLevel = 'default' | 'manual'
+type DoctorRepairAction = 'bootstrap_home' | 'restart_engine' | 'bootstrap_model_config' | 'bootstrap_storage' | 'download_engine_binary'
+
+interface DoctorCheck {
+  id: string
+  label: string
+  status: DoctorStatus
+  detail: string
+  repairable?: boolean
+  repairAction?: DoctorRepairAction
+  repairLevel?: DoctorRepairLevel
+}
+
+interface DoctorGroup {
+  id: 'environment' | 'engine' | 'model' | 'data'
+  title: string
+  status: DoctorStatus
+  summary: string
+  checks: DoctorCheck[]
+}
+
+interface DoctorReport {
+  generatedAt: number
+  overallStatus: DoctorStatus
+  groups: DoctorGroup[]
+}
+
+interface DoctorAPI {
+  run: () => Promise<DoctorReport>
+  repairDefault: () => Promise<{ ok: boolean; actions: DoctorRepairAction[]; error?: string }>
+  repair: (action: DoctorRepairAction) => Promise<{ ok: boolean; error?: string }>
+}
+
 interface HarnessclawAPI {
   connect: () => Promise<{ ok: boolean }>
   disconnect: () => Promise<{ ok: boolean }>
@@ -162,6 +196,7 @@ declare global {
     nanobotConfig: ConfigAPI
     appConfig: ConfigAPI
     appRuntime: AppRuntimeAPI
+    doctor: DoctorAPI
     harnessclaw: HarnessclawAPI
     skills: SkillsAPI
     db: DbAPI

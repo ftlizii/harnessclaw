@@ -4,6 +4,7 @@ import {
   House,
   Zap,
   Puzzle,
+  Stethoscope,
   Settings,
   Moon,
   Sun,
@@ -21,6 +22,7 @@ const navItems: NavItem[] = [
   { icon: House, path: '/', label: '首页' },
   { icon: Zap, path: '/chat', label: '对话' },
   { icon: Puzzle, path: '/skills', label: '技能' },
+  { icon: Stethoscope, path: '/doctor', label: 'Doctor' },
 ]
 
 export function Sidebar() {

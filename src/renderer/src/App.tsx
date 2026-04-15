@@ -7,6 +7,7 @@ import { SessionsPage } from './components/pages/SessionsPage'
 import { ChatPage } from './components/pages/ChatPage'
 import { SkillsPage } from './components/pages/SkillsPage'
 import { SettingsPage } from './components/pages/SettingsPage'
+import { DoctorPage } from './components/pages/DoctorPage'
 
 function RouteLogger() {
   const location = useLocation()
@@ -43,6 +44,7 @@ function App() {
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/skills" element={<SkillsPage />} />
+          <Route path="/doctor" element={<DoctorPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </AppLayout>

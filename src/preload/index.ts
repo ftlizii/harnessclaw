@@ -48,6 +48,13 @@ const appRuntimeAPI = {
   },
 }
 
+const doctorAPI = {
+  run: () => ipcRenderer.invoke('doctor:run'),
+  repairDefault: () => ipcRenderer.invoke('doctor:repair-default'),
+  repair: (action: 'bootstrap_home' | 'restart_engine' | 'bootstrap_model_config' | 'bootstrap_storage' | 'download_engine_binary') =>
+    ipcRenderer.invoke('doctor:repair', action),
+}
+
 const harnessclawAPI = {
   connect: () => ipcRenderer.invoke('harnessclaw:connect'),
   disconnect: () => ipcRenderer.invoke('harnessclaw:disconnect'),
@@ -99,6 +106,7 @@ if (process.contextIsolated) {
     contextBridge.exposeInMainWorld('nanobotConfig', configAPI)
     contextBridge.exposeInMainWorld('appConfig', appConfigAPI)
     contextBridge.exposeInMainWorld('appRuntime', appRuntimeAPI)
+    contextBridge.exposeInMainWorld('doctor', doctorAPI)
     contextBridge.exposeInMainWorld('harnessclaw', harnessclawAPI)
     contextBridge.exposeInMainWorld('skills', skillsAPI)
     contextBridge.exposeInMainWorld('db', dbAPI)
@@ -123,6 +131,8 @@ if (process.contextIsolated) {
   window.appConfig = appConfigAPI
   // @ts-ignore (define in dts)
   window.appRuntime = appRuntimeAPI
+  // @ts-ignore (define in dts)
+  window.doctor = doctorAPI
   // @ts-ignore (define in dts)
   window.harnessclaw = harnessclawAPI
   // @ts-ignore (define in dts)

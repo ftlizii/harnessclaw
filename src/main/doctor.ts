@@ -1,0 +1,897 @@
+import { existsSync, rmSync, statSync, readFileSync, writeFileSync, renameSync, chmodSync } from 'node:fs'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { getDb } from './db'
+import {
+  HARNESSCLAW_DIR,
+  ENGINE_CONFIG_PATH,
+  HARNESSCLAW_CONFIG_PATH,
+  ensureDir,
+  getBundledBinaryFileName,
+  readEngineConfig,
+  readHarnessclawConfig,
+  saveEngineConfig,
+  saveHarnessclawConfig,
+} from './config'
+import { DB_DIR, DB_PATH, LOGS_DIR } from './runtime-paths'
+
+export type DoctorStatus = 'pass' | 'warn' | 'fail'
+export type DoctorGroupId = 'environment' | 'engine' | 'model' | 'data'
+export type DoctorRepairLevel = 'default' | 'manual'
+export type DoctorRepairAction =
+  | 'bootstrap_home'
+  | 'bootstrap_storage'
+  | 'bootstrap_model_config'
+  | 'download_engine_binary'
+  | 'restart_engine'
+
+export interface DoctorCheck {
+  id: string
+  label: string
+  status: DoctorStatus
+  detail: string
+  repairable?: boolean
+  repairAction?: DoctorRepairAction
+  repairLevel?: DoctorRepairLevel
+}
+
+export interface DoctorGroup {
+  id: DoctorGroupId
+  title: string
+  status: DoctorStatus
+  summary: string
+  checks: DoctorCheck[]
+}
+
+export interface DoctorReport {
+  generatedAt: number
+  overallStatus: DoctorStatus
+  groups: DoctorGroup[]
+}
+
+interface ActiveModelConfig {
+  mode: 'direct' | 'bifrost'
+  provider: string
+  model: string
+  apiKey: string
+  baseUrl: string
+}
+
+interface DoctorRunOptions {
+  engineBinaryPath: string | null
+  harnessStatus: {
+    status: string
+    clientId: string
+    sessionId: string
+    subscriptions: string[]
+  }
+  probeTransport: () => Promise<boolean>
+}
+
+const DEFAULT_REPAIR_ACTIONS: DoctorRepairAction[] = [
+  'bootstrap_home',
+  'bootstrap_storage',
+  'bootstrap_model_config',
+]
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function trimTrailingSlash(value: string): string {
+  return value.replace(/\/+$/, '')
+}
+
+function expandUserHomePath(value: string): string {
+  const normalized = value.trim()
+  if (!normalized) return normalized
+  if (normalized === '~') return homedir()
+  if (normalized.startsWith('~/') || normalized.startsWith('~\\')) {
+    return join(homedir(), normalized.slice(2))
+  }
+  return normalized
+}
+
+function deriveStatus(checks: DoctorCheck[]): DoctorStatus {
+  if (checks.some((item) => item.status === 'fail')) return 'fail'
+  if (checks.some((item) => item.status === 'warn')) return 'warn'
+  return 'pass'
+}
+
+function deriveSummary(title: string, status: DoctorStatus): string {
+  if (status === 'pass') return `${title}正常`
+  if (status === 'warn') return `${title}存在告警`
+  return `${title}存在失败项`
+}
+
+function getBinaryFormat(path: string): 'pe' | 'elf' | 'mach-o' | 'unknown' {
+  try {
+    const header = readFileSync(path).subarray(0, 4)
+    const hex = Array.from(header).map((x) => x.toString(16).padStart(2, '0')).join('').toUpperCase()
+    if (hex.startsWith('4D5A')) return 'pe'
+    if (hex === '7F454C46') return 'elf'
+    if (hex === 'CFFAEDFE' || hex === 'FEEDFACF' || hex === 'CAFEBABE') return 'mach-o'
+    return 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+function expectedBinaryFormat(
+  platform: NodeJS.Platform = process.platform,
+): 'pe' | 'mach-o' | 'elf' {
+  if (platform === 'win32') return 'pe'
+  if (platform === 'darwin') return 'mach-o'
+  return 'elf'
+}
+
+function getLocalEngineBinaryPath(platform: NodeJS.Platform = process.platform): string {
+  const extension = platform === 'win32' ? '.exe' : ''
+  return join(HARNESSCLAW_DIR, 'bin', `harnessclaw-engine${extension}`)
+}
+
+function getEngineDownloadUrls(): string[] {
+  const envUrl = (process.env.HARNESSCLAW_ENGINE_DOWNLOAD_URL || '').trim()
+  const fileCandidates = [
+    getBundledBinaryFileName('harnessclaw-engine'),
+    process.platform === 'win32' ? 'harnessclaw-engine.exe' : 'harnessclaw-engine',
+    'harnessclaw-engine',
+  ]
+  const repos = [
+    (process.env.HARNESSCLAW_ENGINE_GITHUB_REPO || '').trim(),
+    'harnessclaw/harnessclaw',
+    'ftlizii/harnessclaw',
+  ].filter(Boolean)
+
+  const urls: string[] = []
+  if (envUrl) urls.push(envUrl)
+  for (const repo of repos) {
+    for (const file of fileCandidates) {
+      urls.push(`https://raw.githubusercontent.com/${repo}/main/resources/bin/${file}`)
+    }
+  }
+  return [...new Set(urls)]
+}
+
+export async function downloadEngineBinaryForCurrentPlatform(): Promise<{
+  ok: boolean
+  error?: string
+  url?: string
+  path?: string
+}> {
+  const urls = getEngineDownloadUrls()
+  const localBinDir = join(HARNESSCLAW_DIR, 'bin')
+  const targetPath = getLocalEngineBinaryPath()
+  const tempPath = `${targetPath}.download.tmp`
+  const expected = expectedBinaryFormat()
+  const failures: string[] = []
+
+  ensureDir(localBinDir)
+
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, { redirect: 'follow' })
+      if (!response.ok) {
+        failures.push(`${url} -> HTTP ${response.status}`)
+        continue
+      }
+
+      const bytes = Buffer.from(await response.arrayBuffer())
+      if (!bytes.length) {
+        failures.push(`${url} -> empty response`)
+        continue
+      }
+
+      writeFileSync(tempPath, bytes)
+      const format = getBinaryFormat(tempPath)
+      if (format !== expected) {
+        failures.push(`${url} -> format ${format}, expected ${expected}`)
+        rmSync(tempPath, { force: true })
+        continue
+      }
+
+      renameSync(tempPath, targetPath)
+      if (process.platform !== 'win32') {
+        chmodSync(targetPath, 0o755)
+      }
+
+      return { ok: true, url, path: targetPath }
+    } catch (error) {
+      failures.push(`${url} -> ${String(error)}`)
+      rmSync(tempPath, { force: true })
+    }
+  }
+
+  return {
+    ok: false,
+    error: `No compatible engine binary found. ${failures.slice(0, 5).join(' | ')}`,
+  }
+}
+
+function makeGroup(id: DoctorGroupId, title: string, checks: DoctorCheck[]): DoctorGroup {
+  const status = deriveStatus(checks)
+  return {
+    id,
+    title,
+    status,
+    summary: deriveSummary(title, status),
+    checks,
+  }
+}
+
+function checkDirectory(
+  id: string,
+  label: string,
+  path: string,
+  repairAction?: DoctorRepairAction,
+): DoctorCheck {
+  if (!existsSync(path)) {
+    return {
+      id,
+      label,
+      status: 'warn',
+      detail: `目录不存在: ${path}`,
+      repairable: Boolean(repairAction),
+      repairAction,
+      repairLevel: repairAction ? 'default' : undefined,
+    }
+  }
+
+  if (!statSync(path).isDirectory()) {
+    return {
+      id,
+      label,
+      status: 'fail',
+      detail: `路径存在但不是目录: ${path}`,
+    }
+  }
+
+  return {
+    id,
+    label,
+    status: 'pass',
+    detail: path,
+  }
+}
+
+function checkWritableDir(
+  id: string,
+  label: string,
+  path: string,
+  repairAction?: DoctorRepairAction,
+): DoctorCheck {
+  const dirCheck = checkDirectory(id, label, path, repairAction)
+  if (dirCheck.status !== 'pass') return dirCheck
+
+  const probeFile = join(path, `.doctor-write-${Date.now()}.tmp`)
+  try {
+    writeFileSync(probeFile, 'ok', 'utf-8')
+    rmSync(probeFile, { force: true })
+    return {
+      id,
+      label,
+      status: 'pass',
+      detail: `目录可写: ${path}`,
+    }
+  } catch (error) {
+    return {
+      id,
+      label,
+      status: 'fail',
+      detail: `目录不可写: ${String(error)}`,
+    }
+  }
+}
+
+function getWorkspaceDirFromConfig(config: Record<string, unknown>): string {
+  const agents = asRecord(config.agents)
+  const defaults = asRecord(agents.defaults)
+  const workspace = asString(defaults.workspace)
+  return expandUserHomePath(workspace || '~/.harnessclaw/workspace')
+}
+
+function getSkillsDirFromWorkspace(workspace: string): string {
+  if (workspace.endsWith('/skills') || workspace.endsWith('\\skills')) {
+    return workspace
+  }
+  return `${workspace.replace(/[\\/]$/, '')}/skills`
+}
+
+function getActiveModelConfig(config: Record<string, unknown>): ActiveModelConfig | null {
+  const llm = asRecord(config.llm)
+  const bifrost = asRecord(llm.bifrost)
+  const bifrostEnabled = bifrost.enabled === true
+  if (bifrostEnabled) {
+    return {
+      mode: 'bifrost',
+      provider: asString(bifrost.provider),
+      model: asString(bifrost.model),
+      apiKey: asString(bifrost.api_key),
+      baseUrl: asString(bifrost.base_url),
+    }
+  }
+
+  const providerName = asString(llm.default_provider)
+  const providers = asRecord(llm.providers)
+  const activeProvider = asRecord(providers[providerName])
+  return {
+    mode: 'direct',
+    provider: providerName,
+    model: asString(activeProvider.model),
+    apiKey: asString(activeProvider.api_key),
+    baseUrl: asString(activeProvider.base_url),
+  }
+}
+
+async function safeReadText(response: Response): Promise<string> {
+  try {
+    return await response.text()
+  } catch {
+    return ''
+  }
+}
+
+async function smokeTestOpenAI(active: ActiveModelConfig): Promise<DoctorCheck> {
+  if (!active.baseUrl || !active.apiKey || !active.model) {
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: 'warn',
+      detail: 'OpenAI兼容配置不完整，跳过连通性测试',
+    }
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10_000)
+  try {
+    const modelsResponse = await fetch(`${trimTrailingSlash(active.baseUrl)}/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${active.apiKey}` },
+      signal: controller.signal,
+    })
+
+    if (modelsResponse.ok) {
+      const payload = await modelsResponse.json().catch(() => ({}))
+      const list = Array.isArray((payload as { data?: unknown[] }).data)
+        ? (payload as { data: Array<Record<string, unknown>> }).data
+        : []
+      const matched = list.some((item) => asString(item.id) === active.model)
+      return {
+        id: 'model:smoke',
+        label: '模型可用性',
+        status: matched ? 'pass' : 'warn',
+        detail: matched
+          ? `模型可达并可鉴权: ${active.model}`
+          : `接口可达，但未在模型列表中找到: ${active.model}`,
+      }
+    }
+
+    if (modelsResponse.status === 404) {
+      const chatResponse = await fetch(`${trimTrailingSlash(active.baseUrl)}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${active.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: active.model,
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 1,
+          temperature: 0,
+        }),
+        signal: controller.signal,
+      })
+
+      if (chatResponse.ok) {
+        return {
+          id: 'model:smoke',
+          label: '模型可用性',
+          status: 'pass',
+          detail: `聊天补探测成功: ${active.model}`,
+        }
+      }
+
+      const body = await safeReadText(chatResponse)
+      return {
+        id: 'model:smoke',
+        label: '模型可用性',
+        status: chatResponse.status === 401 || chatResponse.status === 403 ? 'fail' : 'warn',
+        detail: `聊天补探测失败: HTTP ${chatResponse.status}${body ? ` / ${body.slice(0, 180)}` : ''}`,
+      }
+    }
+
+    const body = await safeReadText(modelsResponse)
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: modelsResponse.status === 401 || modelsResponse.status === 403 ? 'fail' : 'warn',
+      detail: `模型列表探测失败: HTTP ${modelsResponse.status}${body ? ` / ${body.slice(0, 180)}` : ''}`,
+    }
+  } catch (error) {
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: 'fail',
+      detail: `模型探测异常: ${String(error)}`,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function smokeTestAnthropic(active: ActiveModelConfig): Promise<DoctorCheck> {
+  if (!active.baseUrl || !active.apiKey || !active.model) {
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: 'warn',
+      detail: 'Anthropic配置不完整，跳过连通性测试',
+    }
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10_000)
+  try {
+    const response = await fetch(`${trimTrailingSlash(active.baseUrl)}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': active.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: active.model,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      signal: controller.signal,
+    })
+
+    if (response.ok) {
+      return {
+        id: 'model:smoke',
+        label: '模型可用性',
+        status: 'pass',
+        detail: `Anthropic探测成功: ${active.model}`,
+      }
+    }
+
+    const body = await safeReadText(response)
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: response.status === 401 || response.status === 403 ? 'fail' : 'warn',
+      detail: `Anthropic探测失败: HTTP ${response.status}${body ? ` / ${body.slice(0, 180)}` : ''}`,
+    }
+  } catch (error) {
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: 'fail',
+      detail: `Anthropic探测异常: ${String(error)}`,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function smokeTestModel(config: Record<string, unknown>): Promise<DoctorCheck> {
+  const active = getActiveModelConfig(config)
+  if (!active || !active.provider) {
+    return {
+      id: 'model:smoke',
+      label: '模型可用性',
+      status: 'warn',
+      detail: '未检测到有效provider，跳过模型探测',
+    }
+  }
+
+  if (active.provider === 'openai') return smokeTestOpenAI(active)
+  if (active.provider === 'anthropic') return smokeTestAnthropic(active)
+
+  return {
+    id: 'model:smoke',
+    label: '模型可用性',
+    status: 'warn',
+    detail: `当前provider=${active.provider}，Doctor未内置该provider的探测逻辑`,
+  }
+}
+
+async function checkClawhub(config: Record<string, unknown>): Promise<DoctorCheck[]> {
+  const token = asString(config.token)
+  const tokenCheck: DoctorCheck = {
+    id: 'data:clawhub-token',
+    label: 'ClawHub Token',
+    status: token ? 'pass' : 'warn',
+    detail: token ? '已配置' : '未配置，技能市场可能不可用',
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8_000)
+  try {
+    const response = await fetch('https://clawhub.ai/', {
+      method: 'GET',
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      signal: controller.signal,
+      redirect: 'follow',
+    })
+
+    return [
+      tokenCheck,
+      {
+        id: 'data:clawhub-service',
+        label: 'ClawHub服务连通',
+        status: response.ok ? 'pass' : 'warn',
+        detail: response.ok ? '服务可达' : `访问失败: HTTP ${response.status}`,
+      },
+    ]
+  } catch (error) {
+    return [
+      tokenCheck,
+      {
+        id: 'data:clawhub-service',
+        label: 'ClawHub服务连通',
+        status: 'warn',
+        detail: `访问异常: ${String(error)}`,
+      },
+    ]
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function buildDefaultEngineConfig(existing: Record<string, unknown> = {}): Record<string, unknown> {
+  const llm = asRecord(existing.llm)
+  const providers = asRecord(llm.providers)
+  const channels = asRecord(existing.channels)
+  const websocket = asRecord(channels.websocket)
+  const agents = asRecord(existing.agents)
+  const defaults = asRecord(agents.defaults)
+
+  return {
+    ...existing,
+    llm: {
+      ...llm,
+      default_provider: asString(llm.default_provider) || 'openai',
+      providers: {
+        anthropic: {
+          api_key: '',
+          base_url: '',
+          model: '',
+          ...asRecord(providers.anthropic),
+        },
+        openai: {
+          api_key: '',
+          base_url: '',
+          model: 'xopglm5',
+          ...asRecord(providers.openai),
+        },
+      },
+      bifrost: {
+        enabled: false,
+        provider: '',
+        model: '',
+        api_key: '',
+        base_url: '',
+        ...asRecord(llm.bifrost),
+      },
+    },
+    channels: {
+      ...channels,
+      websocket: {
+        enabled: true,
+        host: '0.0.0.0',
+        port: 8081,
+        path: '/ws',
+        token: '',
+        ...websocket,
+      },
+    },
+    agents: {
+      ...agents,
+      defaults: {
+        workspace: asString(defaults.workspace) || '~/.harnessclaw/workspace',
+        provider: asString(defaults.provider) || 'openai',
+        model: asString(defaults.model) || 'xopglm5',
+        ...defaults,
+      },
+    },
+    clawhub: {
+      token: '',
+      ...asRecord(existing.clawhub),
+    },
+    permission: {
+      mode: 'default',
+      ...asRecord(existing.permission),
+    },
+  }
+}
+
+function getModelChecks(config: Record<string, unknown>): DoctorCheck[] {
+  const llm = asRecord(config.llm)
+  const bifrost = asRecord(llm.bifrost)
+  const providerName = asString(llm.default_provider)
+  const providers = asRecord(llm.providers)
+  const provider = providerName ? asRecord(providers[providerName]) : {}
+  const bifrostEnabled = bifrost.enabled === true
+
+  const activeMode = bifrostEnabled ? 'bifrost' : 'direct'
+  const activeProvider = bifrostEnabled ? asString(bifrost.provider) : providerName
+  const activeModel = bifrostEnabled ? asString(bifrost.model) : asString(provider.model)
+  const activeApiKey = bifrostEnabled ? asString(bifrost.api_key) : asString(provider.api_key)
+  const activeBaseUrl = bifrostEnabled ? asString(bifrost.base_url) : asString(provider.base_url)
+
+  return [
+    {
+      id: 'model:mode',
+      label: '模型接入模式',
+      status: activeProvider ? 'pass' : 'warn',
+      detail: activeProvider ? `${activeMode} / ${activeProvider}` : '未检测到有效provider',
+      repairable: !activeProvider,
+      repairAction: !activeProvider ? 'bootstrap_model_config' : undefined,
+      repairLevel: !activeProvider ? 'default' : undefined,
+    },
+    {
+      id: 'model:key',
+      label: 'API Key',
+      status: activeApiKey ? 'pass' : 'fail',
+      detail: activeApiKey ? '已配置' : '未配置',
+    },
+    {
+      id: 'model:base-url',
+      label: 'Base URL',
+      status: activeBaseUrl ? 'pass' : 'warn',
+      detail: activeBaseUrl || '未配置',
+      repairable: !activeBaseUrl,
+      repairAction: !activeBaseUrl ? 'bootstrap_model_config' : undefined,
+      repairLevel: !activeBaseUrl ? 'default' : undefined,
+    },
+    {
+      id: 'model:model',
+      label: '模型名称',
+      status: activeModel ? 'pass' : 'fail',
+      detail: activeModel || '未配置',
+      repairable: !activeModel,
+      repairAction: !activeModel ? 'bootstrap_model_config' : undefined,
+      repairLevel: !activeModel ? 'default' : undefined,
+    },
+  ]
+}
+
+export async function runDoctorChecks(options: DoctorRunOptions): Promise<DoctorReport> {
+  const engineConfig = readEngineConfig({})
+  const appConfig = readHarnessclawConfig({})
+  const workspace = getWorkspaceDirFromConfig(engineConfig)
+  const skillsDir = getSkillsDirFromWorkspace(workspace)
+  const transportOk = await options.probeTransport().catch(() => false)
+  const modelSmokeCheck = await smokeTestModel(engineConfig)
+  const clawhubChecks = await checkClawhub(asRecord(engineConfig.clawhub))
+
+  const environmentChecks: DoctorCheck[] = [
+    {
+      id: 'environment:engine-binary',
+      label: '本地引擎二进制',
+      status: options.engineBinaryPath && existsSync(options.engineBinaryPath) ? 'pass' : 'fail',
+      detail: options.engineBinaryPath && existsSync(options.engineBinaryPath)
+        ? options.engineBinaryPath
+        : '未找到可用引擎二进制（resources/bin 或 ~/.harnessclaw/bin）',
+      repairable: !(options.engineBinaryPath && existsSync(options.engineBinaryPath)),
+      repairAction: !(options.engineBinaryPath && existsSync(options.engineBinaryPath))
+        ? 'download_engine_binary'
+        : undefined,
+      repairLevel: !(options.engineBinaryPath && existsSync(options.engineBinaryPath))
+        ? 'manual'
+        : undefined,
+    },
+    {
+      id: 'environment:home',
+      label: 'HarnessClaw Home',
+      status: existsSync(HARNESSCLAW_DIR) ? 'pass' : 'warn',
+      detail: existsSync(HARNESSCLAW_DIR) ? HARNESSCLAW_DIR : '尚未初始化',
+      repairable: !existsSync(HARNESSCLAW_DIR),
+      repairAction: !existsSync(HARNESSCLAW_DIR) ? 'bootstrap_home' : undefined,
+      repairLevel: !existsSync(HARNESSCLAW_DIR) ? 'default' : undefined,
+    },
+    {
+      id: 'environment:engine-config',
+      label: '引擎配置文件',
+      status: existsSync(ENGINE_CONFIG_PATH) ? 'pass' : 'warn',
+      detail: existsSync(ENGINE_CONFIG_PATH) ? ENGINE_CONFIG_PATH : '未生成 harnessclaw-engine.yaml',
+      repairable: !existsSync(ENGINE_CONFIG_PATH),
+      repairAction: !existsSync(ENGINE_CONFIG_PATH) ? 'bootstrap_model_config' : undefined,
+      repairLevel: !existsSync(ENGINE_CONFIG_PATH) ? 'default' : undefined,
+    },
+    {
+      id: 'environment:app-config',
+      label: '应用配置文件',
+      status: existsSync(HARNESSCLAW_CONFIG_PATH) ? 'pass' : 'warn',
+      detail: existsSync(HARNESSCLAW_CONFIG_PATH) ? HARNESSCLAW_CONFIG_PATH : '未生成 harnessclaw.json',
+      repairable: !existsSync(HARNESSCLAW_CONFIG_PATH),
+      repairAction: !existsSync(HARNESSCLAW_CONFIG_PATH) ? 'bootstrap_home' : undefined,
+      repairLevel: !existsSync(HARNESSCLAW_CONFIG_PATH) ? 'default' : undefined,
+    },
+  ]
+
+  if (options.engineBinaryPath && existsSync(options.engineBinaryPath)) {
+    const format = getBinaryFormat(options.engineBinaryPath)
+    const expected = expectedBinaryFormat()
+    const compatible = format === expected
+    environmentChecks.splice(1, 0, {
+      id: 'environment:engine-binary-format',
+      label: '引擎二进制格式',
+      status: compatible ? 'pass' : 'fail',
+      detail: compatible
+        ? `检测为 ${format}，与当前平台匹配`
+        : `检测为 ${format}，当前平台需要 ${expected}`,
+      repairable: !compatible,
+      repairAction: !compatible ? 'download_engine_binary' : undefined,
+      repairLevel: !compatible ? 'manual' : undefined,
+    })
+  }
+
+  const engineDisconnected = options.harnessStatus.status !== 'connected'
+  const engineChecks: DoctorCheck[] = [
+    {
+      id: 'engine:status',
+      label: '引擎连接状态',
+      status: options.harnessStatus.status === 'connected'
+        ? 'pass'
+        : options.harnessStatus.status === 'connecting'
+          ? 'warn'
+          : 'fail',
+      detail: `当前状态: ${options.harnessStatus.status}`,
+      repairable: engineDisconnected,
+      repairAction: engineDisconnected ? 'restart_engine' : undefined,
+      repairLevel: engineDisconnected ? 'manual' : undefined,
+    },
+    {
+      id: 'engine:probe',
+      label: 'WebSocket探活',
+      status: transportOk ? 'pass' : 'fail',
+      detail: transportOk ? 'ws://127.0.0.1:8081/ws 可达' : '探活失败，无法确认链路可用',
+      repairable: !transportOk,
+      repairAction: !transportOk ? 'restart_engine' : undefined,
+      repairLevel: !transportOk ? 'manual' : undefined,
+    },
+    {
+      id: 'engine:session',
+      label: '会话状态',
+      status: options.harnessStatus.sessionId ? 'pass' : 'warn',
+      detail: options.harnessStatus.sessionId || '尚未建立默认会话',
+    },
+  ]
+
+  const dataChecks: DoctorCheck[] = [
+    checkDirectory('data:db-dir', '数据库目录', DB_DIR, 'bootstrap_storage'),
+    checkWritableDir('data:logs-dir', '日志目录可写', LOGS_DIR, 'bootstrap_storage'),
+    checkDirectory('data:skills-dir', '技能目录', skillsDir, 'bootstrap_storage'),
+    {
+      id: 'data:db-file',
+      label: 'SQLite文件',
+      status: existsSync(DB_PATH) ? 'pass' : 'warn',
+      detail: existsSync(DB_PATH) ? DB_PATH : '数据库文件不存在，将在首次写入时创建',
+      repairable: !existsSync(DB_PATH),
+      repairAction: !existsSync(DB_PATH) ? 'bootstrap_storage' : undefined,
+      repairLevel: !existsSync(DB_PATH) ? 'default' : undefined,
+    },
+    {
+      id: 'data:db-open',
+      label: 'SQLite可访问',
+      status: (() => {
+        try {
+          getDb()
+          return 'pass' as const
+        } catch {
+          return 'fail' as const
+        }
+      })(),
+      detail: (() => {
+        try {
+          getDb()
+          return 'SQLite可访问'
+        } catch (error) {
+          return `SQLite打开失败: ${String(error)}`
+        }
+      })(),
+    },
+    ...clawhubChecks,
+    {
+      id: 'data:app-config-loaded',
+      label: '应用配置可读',
+      status: appConfig._error ? 'fail' : 'pass',
+      detail: appConfig._error ? String(appConfig._error) : 'harnessclaw.json 可读取',
+    },
+  ]
+
+  for (const check of dataChecks) {
+    if (check.repairAction && !check.repairLevel) {
+      check.repairLevel = check.repairAction === 'restart_engine' ? 'manual' : 'default'
+    }
+  }
+
+  const modelChecks = [...getModelChecks(engineConfig), modelSmokeCheck]
+  const groups = [
+    makeGroup('environment', '环境', environmentChecks),
+    makeGroup('engine', '引擎', engineChecks),
+    makeGroup('model', '模型', modelChecks),
+    makeGroup('data', '数据', dataChecks),
+  ]
+
+  return {
+    generatedAt: Date.now(),
+    overallStatus: deriveStatus(groups.flatMap((group) => group.checks)),
+    groups,
+  }
+}
+
+export function repairDoctorAction(action: DoctorRepairAction): { ok: boolean; error?: string } {
+  try {
+    switch (action) {
+      case 'bootstrap_home':
+        ensureDir(HARNESSCLAW_DIR)
+        if (!existsSync(HARNESSCLAW_CONFIG_PATH)) {
+          const saveResult = saveHarnessclawConfig({})
+          if (!saveResult.ok) return saveResult
+        }
+        return { ok: true }
+      case 'bootstrap_storage':
+        {
+          const engineConfig = readEngineConfig({})
+          const workspace = getWorkspaceDirFromConfig(engineConfig)
+          const skillsDir = getSkillsDirFromWorkspace(workspace)
+        ensureDir(HARNESSCLAW_DIR)
+        ensureDir(DB_DIR)
+        ensureDir(LOGS_DIR)
+          ensureDir(workspace)
+          ensureDir(skillsDir)
+        }
+        return { ok: true }
+      case 'bootstrap_model_config': {
+        ensureDir(HARNESSCLAW_DIR)
+        const existing = readEngineConfig({})
+        const next = buildDefaultEngineConfig(existing)
+        return saveEngineConfig(next)
+      }
+      case 'restart_engine':
+        // Restart is handled by ipc layer (main index.ts)
+        return { ok: true }
+      case 'download_engine_binary':
+        // Download is handled by ipc layer (main index.ts)
+        return { ok: true }
+      default:
+        return { ok: false, error: `Unknown repair action: ${String(action)}` }
+    }
+  } catch (error) {
+    return { ok: false, error: String(error) }
+  }
+}
+
+export function repairDoctorDefaults(): {
+  ok: boolean
+  actions: DoctorRepairAction[]
+  error?: string
+} {
+  const executed: DoctorRepairAction[] = []
+  for (const action of DEFAULT_REPAIR_ACTIONS) {
+    const result = repairDoctorAction(action)
+    if (!result.ok) {
+      return {
+        ok: false,
+        actions: executed,
+        error: result.error || `Failed on action: ${action}`,
+      }
+    }
+    executed.push(action)
+  }
+
+  return {
+    ok: true,
+    actions: executed,
+  }
+}

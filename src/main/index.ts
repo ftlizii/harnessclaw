@@ -1,6 +1,6 @@
 import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
 import { basename, extname, join } from 'path'
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, rmSync } from 'fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, rmSync, copyFileSync } from 'fs'
 import { spawn, ChildProcess } from 'child_process'
 import { pathToFileURL } from 'url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
@@ -27,6 +27,13 @@ import {
   RENDERER_LOG_PATH,
   USAGE_LOG_PATH,
 } from './runtime-paths'
+import {
+  downloadEngineBinaryForCurrentPlatform,
+  repairDoctorAction,
+  repairDoctorDefaults,
+  runDoctorChecks,
+  type DoctorRepairAction,
+} from './doctor'
 import {
   type LogLevel,
   type LogThreshold,
@@ -221,17 +228,66 @@ function buildExportPayload(type: string): { name: string; content: string } {
   }
 }
 
+function getLocalEngineBinaryPath(platform: NodeJS.Platform = process.platform): string {
+  const extension = platform === 'win32' ? '.exe' : ''
+  return join(HARNESSCLAW_DIR, 'bin', `harnessclaw-engine${extension}`)
+}
+
+function getDoctorEngineBinaryPath(): string | null {
+  if (HARNESSCLAW_ENGINE_BIN && existsSync(HARNESSCLAW_ENGINE_BIN)) {
+    return HARNESSCLAW_ENGINE_BIN
+  }
+  const localPath = getLocalEngineBinaryPath()
+  if (existsSync(localPath)) {
+    return localPath
+  }
+  return null
+}
+
+function getSpawnableEngineBinaryPath(): string | null {
+  if (HARNESSCLAW_ENGINE_BIN && existsSync(HARNESSCLAW_ENGINE_BIN)) {
+    if (process.platform !== 'win32' || extname(HARNESSCLAW_ENGINE_BIN).toLowerCase() === '.exe') {
+      return HARNESSCLAW_ENGINE_BIN
+    }
+
+    const localBinDir = join(HARNESSCLAW_DIR, 'bin')
+    const localExePath = getLocalEngineBinaryPath()
+    try {
+      ensureDir(localBinDir)
+      copyFileSync(HARNESSCLAW_ENGINE_BIN, localExePath)
+      return localExePath
+    } catch (error) {
+      console.error('[HarnessclawEngine] Failed to materialize .exe wrapper:', error)
+      return HARNESSCLAW_ENGINE_BIN
+    }
+  }
+
+  const localPath = getLocalEngineBinaryPath()
+  if (existsSync(localPath)) {
+    return localPath
+  }
+
+  return null
+}
+
 function startHarnessclawEngine(): void {
   if (harnessclawEngineProcess) return
-  if (!HARNESSCLAW_ENGINE_BIN || !existsSync(HARNESSCLAW_ENGINE_BIN)) {
+  const spawnableBinaryPath = getSpawnableEngineBinaryPath()
+  if (!spawnableBinaryPath || !existsSync(spawnableBinaryPath)) {
     console.warn('[HarnessclawEngine] Binary not found:', HARNESSCLAW_ENGINE_BIN || '<missing>')
     return
   }
   console.log('[HarnessclawEngine] Starting engine...')
-  harnessclawEngineProcess = spawn(HARNESSCLAW_ENGINE_BIN, ['-config', ENGINE_CONFIG_PATH], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    detached: false,
-  })
+  try {
+    harnessclawEngineProcess = spawn(spawnableBinaryPath, ['-config', ENGINE_CONFIG_PATH], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: false,
+    })
+  } catch (error) {
+    console.error('[HarnessclawEngine] Spawn threw synchronously:', error)
+    harnessclawEngineProcess = null
+    return
+  }
   harnessclawEngineProcess.stdout?.on('data', (data) => {
     process.stdout.write(`[HarnessclawEngine] ${data}`)
   })
@@ -383,6 +439,40 @@ app.whenReady().then(() => {
     } catch (error) {
       return { ok: false, error: String(error) }
     }
+  })
+
+  ipcMain.handle('doctor:run', async () => {
+    return runDoctorChecks({
+      engineBinaryPath: getDoctorEngineBinaryPath(),
+      harnessStatus: harnessclawClient.getStatus(),
+      probeTransport: () => harnessclawClient.probe(),
+    })
+  })
+
+  ipcMain.handle('doctor:repair', async (_, action: DoctorRepairAction) => {
+    if (action === 'download_engine_binary') {
+      const result = await downloadEngineBinaryForCurrentPlatform()
+      if (!result.ok) return result
+      harnessclawClient.disconnect()
+      stopHarnessclawEngine()
+      startHarnessclawEngine()
+      harnessclawClient.connect()
+      return result
+    }
+
+    if (action === 'restart_engine') {
+      harnessclawClient.disconnect()
+      stopHarnessclawEngine()
+      startHarnessclawEngine()
+      harnessclawClient.connect()
+      return { ok: true }
+    }
+
+    return repairDoctorAction(action)
+  })
+
+  ipcMain.handle('doctor:repair-default', async () => {
+    return repairDoctorDefaults()
   })
 
   // Skills reader
