@@ -3,7 +3,28 @@ import { ElectronAPI } from '@electron-toolkit/preload'
 interface AppBridgeAPI {
   isFirstLaunch: () => Promise<boolean>
   markLaunched: () => Promise<{ ok: boolean; error?: string }>
+  getVersion: () => Promise<string>
   checkForUpdates: () => Promise<{ ok: boolean; version?: string; error?: string }>
+  onUpdateEvent: (callback: (event: AppUpdateEvent) => void) => () => void
+}
+
+interface AppUpdateEvent {
+  type:
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'download-started'
+    | 'download-deferred'
+    | 'download-progress'
+    | 'downloaded'
+    | 'error'
+  version?: string
+  releaseNotes?: unknown
+  percent?: number
+  transferred?: number
+  total?: number
+  bytesPerSecond?: number
+  message?: string
 }
 
 interface ConfigAPI {
@@ -67,6 +88,45 @@ interface AppRuntimeAPI {
   onStatus: (callback: (status: AppRuntimeStatus) => void) => () => void
 }
 
+type DoctorStatus = 'pass' | 'warn' | 'fail'
+type DoctorRepairLevel = 'default' | 'manual'
+type DoctorRepairAction =
+  | 'bootstrap_home'
+  | 'bootstrap_storage'
+  | 'bootstrap_model_config'
+  | 'download_engine_binary'
+  | 'restart_engine'
+
+interface DoctorCheck {
+  id: string
+  label: string
+  status: DoctorStatus
+  detail: string
+  repairable?: boolean
+  repairAction?: DoctorRepairAction
+  repairLevel?: DoctorRepairLevel
+}
+
+interface DoctorGroup {
+  id: 'environment' | 'engine' | 'model' | 'data'
+  title: string
+  status: DoctorStatus
+  summary: string
+  checks: DoctorCheck[]
+}
+
+interface DoctorReport {
+  generatedAt: number
+  overallStatus: DoctorStatus
+  groups: DoctorGroup[]
+}
+
+interface DoctorAPI {
+  run: () => Promise<DoctorReport>
+  repairDefault: () => Promise<{ ok: boolean; actions: DoctorRepairAction[]; error?: string }>
+  repair: (action: DoctorRepairAction) => Promise<{ ok: boolean; error?: string }>
+}
+
 interface HarnessclawAPI {
   connect: () => Promise<{ ok: boolean }>
   disconnect: () => Promise<{ ok: boolean }>
@@ -90,12 +150,88 @@ interface SkillInfo {
   allowedTools: string
   hasReferences: boolean
   hasTemplates: boolean
+  source?: SkillSourceInfo
+}
+
+interface SkillSourceInfo {
+  key: string
+  repoId: string
+  repoName: string
+  repoUrl: string
+  branch: string
+  path: string
+}
+
+interface SkillRepository {
+  id: string
+  name: string
+  provider: 'github'
+  repoUrl: string
+  owner: string
+  repo: string
+  branch: string
+  basePath: string
+  proxy: SkillRepositoryProxy
+  enabled: boolean
+  lastDiscoveredAt?: number
+  lastError?: string
+}
+
+interface SkillRepositoryProxy {
+  enabled: boolean
+  protocol: 'http' | 'https' | 'socks5'
+  host: string
+  port: string
+}
+
+interface SkillDiscoveryEvent {
+  type: 'started' | 'finished' | 'failed'
+  taskId: string
+  repositoryId?: string
+  repositoryCount?: number
+  successCount?: number
+  errorCount?: number
+  skillCount?: number
+  error?: string
+}
+
+interface DiscoveredSkill {
+  key: string
+  repoId: string
+  repoName: string
+  repoUrl: string
+  owner: string
+  repo: string
+  branch: string
+  skillPath: string
+  directoryName: string
+  name: string
+  description: string
+  allowedTools: string
+  hasReferences: boolean
+  hasTemplates: boolean
 }
 
 interface SkillsAPI {
   list: () => Promise<SkillInfo[]>
   read: (id: string) => Promise<string>
   delete: (id: string) => Promise<{ ok: boolean; error?: string }>
+  listRepositories: () => Promise<SkillRepository[]>
+  saveRepository: (input: {
+    id?: string
+    name?: string
+    repoUrl: string
+    branch?: string
+    basePath?: string
+    proxy?: Partial<SkillRepositoryProxy>
+    enabled?: boolean
+  }) => Promise<{ ok: boolean; repo?: SkillRepository; error?: string }>
+  removeRepository: (id: string) => Promise<{ ok: boolean; error?: string }>
+  discover: (repositoryId?: string) => Promise<{ ok: boolean; started: boolean; taskId?: string; error?: string }>
+  listDiscovered: (repositoryId?: string) => Promise<DiscoveredSkill[]>
+  previewDiscovered: (repositoryId: string, skillPath: string) => Promise<string>
+  installDiscovered: (repositoryId: string, skillPath: string) => Promise<{ ok: boolean; id?: string; error?: string }>
+  onDiscoveryEvent: (callback: (event: SkillDiscoveryEvent) => void) => () => void
 }
 
 interface DbSessionRow {
@@ -162,6 +298,7 @@ declare global {
     nanobotConfig: ConfigAPI
     appConfig: ConfigAPI
     appRuntime: AppRuntimeAPI
+    doctor: DoctorAPI
     harnessclaw: HarnessclawAPI
     skills: SkillsAPI
     db: DbAPI

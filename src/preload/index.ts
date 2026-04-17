@@ -7,7 +7,13 @@ const api = {}
 const appAPI = {
   isFirstLaunch: () => ipcRenderer.invoke('app:isFirstLaunch'),
   markLaunched: () => ipcRenderer.invoke('app:markLaunched'),
+  getVersion: () => ipcRenderer.invoke('app:getVersion'),
   checkForUpdates: () => ipcRenderer.invoke('app:update:check'),
+  onUpdateEvent: (callback: (event: Record<string, unknown>) => void) => {
+    const handler = (_: Electron.IpcRendererEvent, event: Record<string, unknown>): void => callback(event)
+    ipcRenderer.on('app:update-event', handler)
+    return () => ipcRenderer.removeListener('app:update-event', handler)
+  },
 }
 
 const configAPI = {
@@ -48,6 +54,13 @@ const appRuntimeAPI = {
   },
 }
 
+const doctorAPI = {
+  run: () => ipcRenderer.invoke('doctor:run'),
+  repairDefault: () => ipcRenderer.invoke('doctor:repair-default'),
+  repair: (action: 'bootstrap_home' | 'bootstrap_storage' | 'bootstrap_model_config' | 'download_engine_binary' | 'restart_engine') =>
+    ipcRenderer.invoke('doctor:repair', action),
+}
+
 const harnessclawAPI = {
   connect: () => ipcRenderer.invoke('harnessclaw:connect'),
   disconnect: () => ipcRenderer.invoke('harnessclaw:disconnect'),
@@ -76,6 +89,33 @@ const skillsAPI = {
   list: () => ipcRenderer.invoke('skills:list'),
   read: (id: string) => ipcRenderer.invoke('skills:read', id),
   delete: (id: string) => ipcRenderer.invoke('skills:delete', id),
+  listRepositories: () => ipcRenderer.invoke('skills:listRepositories'),
+  saveRepository: (input: {
+    id?: string
+    name?: string
+    repoUrl: string
+    branch?: string
+    basePath?: string
+    proxy?: {
+      enabled?: boolean
+      protocol?: 'http' | 'https' | 'socks5'
+      host?: string
+      port?: string
+    }
+    enabled?: boolean
+  }) => ipcRenderer.invoke('skills:saveRepository', input),
+  removeRepository: (id: string) => ipcRenderer.invoke('skills:removeRepository', id),
+  discover: (repositoryId?: string) => ipcRenderer.invoke('skills:discover', repositoryId),
+  listDiscovered: (repositoryId?: string) => ipcRenderer.invoke('skills:listDiscovered', repositoryId),
+  previewDiscovered: (repositoryId: string, skillPath: string) =>
+    ipcRenderer.invoke('skills:previewDiscovered', repositoryId, skillPath),
+  installDiscovered: (repositoryId: string, skillPath: string) =>
+    ipcRenderer.invoke('skills:installDiscovered', repositoryId, skillPath),
+  onDiscoveryEvent: (callback: (event: Record<string, unknown>) => void) => {
+    const handler = (_: Electron.IpcRendererEvent, event: Record<string, unknown>): void => callback(event)
+    ipcRenderer.on('skills:discovery-event', handler)
+    return () => ipcRenderer.removeListener('skills:discovery-event', handler)
+  },
 }
 
 const dbAPI = {
@@ -99,6 +139,7 @@ if (process.contextIsolated) {
     contextBridge.exposeInMainWorld('nanobotConfig', configAPI)
     contextBridge.exposeInMainWorld('appConfig', appConfigAPI)
     contextBridge.exposeInMainWorld('appRuntime', appRuntimeAPI)
+    contextBridge.exposeInMainWorld('doctor', doctorAPI)
     contextBridge.exposeInMainWorld('harnessclaw', harnessclawAPI)
     contextBridge.exposeInMainWorld('skills', skillsAPI)
     contextBridge.exposeInMainWorld('db', dbAPI)
@@ -123,6 +164,8 @@ if (process.contextIsolated) {
   window.appConfig = appConfigAPI
   // @ts-ignore (define in dts)
   window.appRuntime = appRuntimeAPI
+  // @ts-ignore (define in dts)
+  window.doctor = doctorAPI
   // @ts-ignore (define in dts)
   window.harnessclaw = harnessclawAPI
   // @ts-ignore (define in dts)

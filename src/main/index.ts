@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, nativeImage } from 'electron'
 import { basename, extname, join } from 'path'
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync, rmSync } from 'fs'
 import { spawn, ChildProcess } from 'child_process'
@@ -11,6 +11,8 @@ import {
   ENGINE_CONFIG_PATH,
   resolveBundledBinaryPath,
   ensureDir,
+  ensureHarnessclawConfigInitialized,
+  ensureEngineConfigInitialized,
   readEngineConfig,
   saveEngineConfig,
   readHarnessclawConfig,
@@ -28,6 +30,13 @@ import {
   USAGE_LOG_PATH,
 } from './runtime-paths'
 import {
+  downloadEngineBinaryForCurrentPlatform,
+  repairDoctorAction,
+  repairDoctorDefaults,
+  runDoctorChecks,
+  type DoctorRepairAction,
+} from './doctor'
+import {
   type LogLevel,
   type LogThreshold,
   type UsageLogEntry,
@@ -43,6 +52,18 @@ import {
   writeRendererLog,
   writeUsageLog,
 } from './logging'
+import {
+  deleteInstalledSkill,
+  installDiscoveredSkill,
+  listDiscoveredSkills,
+  listInstalledSkills,
+  listSkillRepositories,
+  previewDiscoveredSkill,
+  readInstalledSkill,
+  removeSkillRepository,
+  saveSkillRepository,
+  startDiscoverSkills,
+} from './skills-market'
 
 type PersistedSubagent = { taskId: string; label: string; status: string }
 
@@ -68,10 +89,30 @@ function getModuleKey(subagent?: PersistedSubagent): string {
 }
 
 const HARNESSCLAW_LAUNCHED_FLAG = join(HARNESSCLAW_DIR, '.launched')
-const HARNESSCLAW_ENGINE_BIN = resolveBundledBinaryPath('harnessclaw-engine')
-const SKILLS_DIR = join(HARNESSCLAW_DIR, 'workspace', 'skills')
-
 let harnessclawEngineProcess: ChildProcess | null = null
+
+function resolveDevIconPath(): string | undefined {
+  const candidates = [
+    join(process.cwd(), 'resources', 'icon.png'),
+    join(app.getAppPath(), 'resources', 'icon.png'),
+  ]
+
+  return candidates.find((candidate) => existsSync(candidate))
+}
+
+function applyDevAppIcon(): string | undefined {
+  const iconPath = resolveDevIconPath()
+  if (!iconPath) return undefined
+
+  if (process.platform === 'darwin') {
+    const image = nativeImage.createFromPath(iconPath)
+    if (!image.isEmpty()) {
+      app.dock.setIcon(image)
+    }
+  }
+
+  return iconPath
+}
 
 interface PickedLocalFile {
   name: string
@@ -97,14 +138,37 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 function inferConfiguredProvider(config: Record<string, unknown>): string {
-  const providers = asRecord(config.providers)
-  for (const [key, rawValue] of Object.entries(providers)) {
-    const provider = asRecord(rawValue)
-    if (provider.enabled === false) continue
-    if (typeof provider.api_key === 'string' && provider.api_key.trim()) {
-      return key
+  const llm = asRecord(config.llm)
+  const providerGroups = [asRecord(config.providers), asRecord(llm.providers)]
+
+  for (const providers of providerGroups) {
+    for (const [key, rawValue] of Object.entries(providers)) {
+      const provider = asRecord(rawValue)
+      if (provider.enabled === false) continue
+
+      const apiKey = typeof provider.api_key === 'string'
+        ? provider.api_key
+        : typeof provider.apiKey === 'string'
+          ? provider.apiKey
+          : ''
+      const baseUrl = typeof provider.base_url === 'string'
+        ? provider.base_url
+        : typeof provider.apiBase === 'string'
+          ? provider.apiBase
+          : typeof provider.baseUrl === 'string'
+            ? provider.baseUrl
+            : ''
+
+      if (apiKey.trim()) {
+        return key
+      }
+
+      if ((key === 'ollama' || key === 'lmstudio' || key === 'vllm') && baseUrl.trim()) {
+        return key
+      }
     }
   }
+
   return 'unknown'
 }
 
@@ -124,6 +188,21 @@ function broadcastAppRuntimeStatus(): void {
   const status = inferAppRuntimeStatus()
   BrowserWindow.getAllWindows().forEach((win) => {
     win.webContents.send('app-runtime:status', status)
+  })
+}
+
+function broadcastSkillDiscoveryEvent(event: {
+  type: 'started' | 'finished' | 'failed'
+  taskId: string
+  repositoryId?: string
+  repositoryCount?: number
+  successCount?: number
+  errorCount?: number
+  skillCount?: number
+  error?: string
+}): void {
+  BrowserWindow.getAllWindows().forEach((win) => {
+    win.webContents.send('skills:discovery-event', event)
   })
 }
 
@@ -221,14 +300,48 @@ function buildExportPayload(type: string): { name: string; content: string } {
   }
 }
 
+function getLocalEngineBinaryPath(platform: NodeJS.Platform = process.platform): string {
+  const extension = platform === 'win32' ? '.exe' : ''
+  return join(HARNESSCLAW_DIR, 'bin', `harnessclaw-engine${extension}`)
+}
+
+function getBundledEngineBinaryPath(): string | null {
+  return resolveBundledBinaryPath('harnessclaw-engine')
+}
+
+function getDoctorEngineBinaryPath(): string | null {
+  const bundledPath = getBundledEngineBinaryPath()
+  if (bundledPath && existsSync(bundledPath)) {
+    return bundledPath
+  }
+  const localPath = getLocalEngineBinaryPath()
+  if (existsSync(localPath)) {
+    return localPath
+  }
+  return null
+}
+
+function getSpawnableEngineBinaryPath(): string | null {
+  const bundledPath = getBundledEngineBinaryPath()
+  if (bundledPath && existsSync(bundledPath)) {
+    return bundledPath
+  }
+  const localPath = getLocalEngineBinaryPath()
+  if (existsSync(localPath)) {
+    return localPath
+  }
+  return null
+}
+
 function startHarnessclawEngine(): void {
   if (harnessclawEngineProcess) return
-  if (!HARNESSCLAW_ENGINE_BIN || !existsSync(HARNESSCLAW_ENGINE_BIN)) {
-    console.warn('[HarnessclawEngine] Binary not found:', HARNESSCLAW_ENGINE_BIN || '<missing>')
+  const spawnableBinaryPath = getSpawnableEngineBinaryPath()
+  if (!spawnableBinaryPath || !existsSync(spawnableBinaryPath)) {
+    console.warn('[HarnessclawEngine] Binary not found:', getBundledEngineBinaryPath() || '<missing>')
     return
   }
   console.log('[HarnessclawEngine] Starting engine...')
-  harnessclawEngineProcess = spawn(HARNESSCLAW_ENGINE_BIN, ['-config', ENGINE_CONFIG_PATH], {
+  harnessclawEngineProcess = spawn(spawnableBinaryPath, ['-config', ENGINE_CONFIG_PATH], {
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: false,
   })
@@ -255,7 +368,42 @@ function stopHarnessclawEngine(): void {
   harnessclawEngineProcess = null
 }
 
+function startHarnessclawRuntime(): void {
+  startHarnessclawEngine()
+  harnessclawClient.connect()
+  broadcastAppRuntimeStatus()
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function restartHarnessclawRuntimeAndProbe(timeoutMs = 8_000): Promise<{ ok: boolean; error?: string }> {
+  harnessclawClient.disconnect()
+  stopHarnessclawEngine()
+  startHarnessclawEngine()
+  harnessclawClient.connect()
+  broadcastAppRuntimeStatus()
+
+  const startedAt = Date.now()
+  while (Date.now() - startedAt < timeoutMs) {
+    const ok = await harnessclawClient.probe(1200)
+    if (ok) {
+      broadcastAppRuntimeStatus()
+      return { ok: true }
+    }
+    await sleep(250)
+  }
+
+  const status = harnessclawClient.getStatus()
+  return {
+    ok: false,
+    error: `Engine restart timeout. current transport status: ${status.status}`,
+  }
+}
+
 function createWindow(): BrowserWindow {
+  const devIconPath = is.dev ? applyDevAppIcon() : undefined
   const mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -266,6 +414,7 @@ function createWindow(): BrowserWindow {
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 16 },
     backgroundColor: '#F5F5F7',
+    ...(process.platform === 'darwin' ? {} : devIconPath ? { icon: devIconPath } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
@@ -296,6 +445,19 @@ function createWindow(): BrowserWindow {
 app.whenReady().then(() => {
   electronApp.setAppUserModelId('com.iflytek.harnessclaw')
   ensureLoggingDirs()
+  const appConfigInit = ensureHarnessclawConfigInitialized()
+  const engineConfigInit = ensureEngineConfigInitialized()
+  if (!appConfigInit.ok) {
+    writeAppLog('error', 'app.config', 'Failed to initialize app config', {
+      error: appConfigInit.error || 'unknown error',
+    })
+  }
+  if (!engineConfigInit.ok) {
+    writeAppLog('error', 'engine.config', 'Failed to initialize engine config', {
+      path: ENGINE_CONFIG_PATH,
+      error: engineConfigInit.error || 'unknown error',
+    })
+  }
   setLogThreshold(normalizeLogThreshold(asRecord(readHarnessclawConfig({})).logging?.level))
   writeAppLog('info', 'app.lifecycle', 'Application ready')
 
@@ -314,10 +476,17 @@ app.whenReady().then(() => {
         mkdirSync(HARNESSCLAW_DIR, { recursive: true })
       }
       writeFileSync(HARNESSCLAW_LAUNCHED_FLAG, new Date().toISOString(), 'utf-8')
+      if (engineConfigInit.ok) {
+        startHarnessclawRuntime()
+      }
       return { ok: true }
     } catch (err) {
       return { ok: false, error: String(err) }
     }
+  })
+
+  ipcMain.handle('app:getVersion', () => {
+    return app.getVersion()
   })
 
   // Config file read/write
@@ -385,79 +554,98 @@ app.whenReady().then(() => {
     }
   })
 
-  // Skills reader
-  ipcMain.handle('skills:list', () => {
-    try {
-      if (!existsSync(SKILLS_DIR)) return []
-      const dirs = readdirSync(SKILLS_DIR).filter((name) => {
-        const full = join(SKILLS_DIR, name)
-        return statSync(full).isDirectory() && existsSync(join(full, 'SKILL.md'))
-      })
-      return dirs.map((dirName) => {
-        const md = readFileSync(join(SKILLS_DIR, dirName, 'SKILL.md'), 'utf-8')
-        // Parse YAML frontmatter
-        const match = md.match(/^---\n([\s\S]*?)\n---/)
-        const meta: Record<string, string> = {}
-        if (match) {
-          match[1].split('\n').forEach((line) => {
-            const idx = line.indexOf(':')
-            if (idx > 0) {
-              meta[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
-            }
-          })
-        }
-        // Check for references and templates dirs
-        const hasRefs = existsSync(join(SKILLS_DIR, dirName, 'references'))
-        const hasTemplates = existsSync(join(SKILLS_DIR, dirName, 'templates'))
-        return {
-          id: dirName,
-          name: meta.name || dirName,
-          description: meta.description || '',
-          allowedTools: meta['allowed-tools'] || '',
-          hasReferences: hasRefs,
-          hasTemplates: hasTemplates,
-        }
-      })
-    } catch (err) {
-      console.error('[Skills] Failed to list:', err)
-      return []
+  ipcMain.handle('doctor:run', async () => {
+    return runDoctorChecks({
+      engineBinaryPath: getDoctorEngineBinaryPath(),
+      harnessStatus: harnessclawClient.getStatus(),
+      probeTransport: () => harnessclawClient.probe(),
+    })
+  })
+
+  ipcMain.handle('doctor:repair', async (_, action: DoctorRepairAction) => {
+    if (action === 'download_engine_binary') {
+      const result = await downloadEngineBinaryForCurrentPlatform()
+      if (!result.ok) return result
+      const restarted = await restartHarnessclawRuntimeAndProbe()
+      if (!restarted.ok) {
+        return { ok: false, error: restarted.error || 'restart failed after binary download' }
+      }
+      return result
     }
+
+    if (action === 'restart_engine') {
+      return restartHarnessclawRuntimeAndProbe()
+    }
+
+    return repairDoctorAction(action)
+  })
+
+  ipcMain.handle('doctor:repair-default', async () => {
+    return repairDoctorDefaults()
+  })
+
+  // Skills reader and market
+  ipcMain.handle('skills:list', () => {
+    return listInstalledSkills()
   })
 
   ipcMain.handle('skills:read', (_, id: string) => {
-    try {
-      const filePath = join(SKILLS_DIR, id, 'SKILL.md')
-      if (!existsSync(filePath)) return ''
-      return readFileSync(filePath, 'utf-8')
-    } catch (err) {
-      console.error('[Skills] Failed to read:', err)
-      return ''
-    }
+    return readInstalledSkill(id)
   })
 
   ipcMain.handle('skills:delete', (_, id: string) => {
-    try {
-      const trimmed = id.trim()
-      if (!trimmed || trimmed.includes('..') || trimmed.includes('/')) {
-        return { ok: false, error: 'Invalid skill id' }
-      }
-      const skillDir = join(SKILLS_DIR, trimmed)
-      if (!existsSync(skillDir)) {
-        return { ok: false, error: 'Skill not found' }
-      }
-      rmSync(skillDir, { recursive: true, force: true })
-      console.log('[Skills] Deleted:', trimmed)
-      return { ok: true }
-    } catch (err) {
-      console.error('[Skills] Failed to delete:', err)
-      return { ok: false, error: String(err) }
-    }
+    return deleteInstalledSkill(id)
   })
 
-  // Start bundled harnessclaw engine, then connect Harnessclaw (auto-retries until engine is ready)
-  startHarnessclawEngine()
+  ipcMain.handle('skills:listRepositories', () => {
+    return listSkillRepositories()
+  })
+
+  ipcMain.handle('skills:saveRepository', (_, input: {
+    id?: string
+    name?: string
+    repoUrl: string
+    branch?: string
+    basePath?: string
+    proxy?: {
+      enabled?: boolean
+      protocol?: 'http' | 'https' | 'socks5'
+      host?: string
+      port?: string
+    }
+    enabled?: boolean
+  }) => {
+    return saveSkillRepository(input)
+  })
+
+  ipcMain.handle('skills:removeRepository', (_, id: string) => {
+    return removeSkillRepository(id)
+  })
+
+  ipcMain.handle('skills:discover', (_, repositoryId?: string) => {
+    return startDiscoverSkills(repositoryId, broadcastSkillDiscoveryEvent)
+  })
+
+  ipcMain.handle('skills:listDiscovered', (_, repositoryId?: string) => {
+    return listDiscoveredSkills(repositoryId)
+  })
+
+  ipcMain.handle('skills:previewDiscovered', (_, repositoryId: string, skillPath: string) => {
+    return previewDiscoveredSkill(repositoryId, skillPath)
+      .catch((error) => {
+        console.error('[Skills] Failed to preview discovered skill:', error)
+        return ''
+      })
+  })
+
+  ipcMain.handle('skills:installDiscovered', (_, repositoryId: string, skillPath: string) => {
+    return installDiscoveredSkill(repositoryId, skillPath)
+  })
+
   getDb() // Initialize DB on startup
-  harnessclawClient.connect()
+  if (engineConfigInit.ok && existsSync(HARNESSCLAW_LAUNCHED_FLAG)) {
+    startHarnessclawRuntime()
+  }
 
   harnessclawClient.on('statusChange', (status) => {
     BrowserWindow.getAllWindows().forEach((win) => {

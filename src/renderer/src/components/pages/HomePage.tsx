@@ -142,6 +142,15 @@ export function HomePage() {
               )}
             />
             <span>HarnessClaw {currentStatus.label}</span>
+            {harnessclawStatus !== 'connected' && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings', { state: { initialSection: 'doctor' } })}
+                className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-100"
+              >
+                自建修复
+              </button>
+            )}
           </div>
 
           <h1 className="font-pixel-arcade text-[clamp(2.6rem,7vw,4.25rem)] leading-none text-foreground">
@@ -151,6 +160,7 @@ export function HomePage() {
           <p className="max-w-[520px] text-sm leading-6 text-muted-foreground">
             {currentStatus.description}
           </p>
+
         </div>
 
         <div
